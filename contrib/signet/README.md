@@ -2,6 +2,102 @@ Contents
 ========
 This directory contains tools related to Signet, both for running a Signet yourself and for using one.
 
+shrincs.py
+==========
+
+Run a custom signet requiring one SHRINCS signature to authorize each block,
+with nearly weight-limit blocks of real stateful and stateless transaction
+spends. **Every participant must build this branch**, including its signet
+verification change. Older nodes treat the v2 challenge as unknown and do not
+enforce its signature. This remains experimental cryptographic software, not a
+production network or wallet.
+
+From the repository root, rebuild before starting a new network:
+
+```sh
+cmake -S . -B build -DENABLE_WALLET=OFF -DBUILD_GUI=OFF -DBUILD_UTIL=ON
+cmake --build build --parallel 2
+python3 contrib/signet/shrincs.py \
+  --datadir /absolute/path/shrincs-public \
+  --block-interval 600 --port 38333
+```
+
+The default is continuous generation until SIGINT or SIGTERM. Run the same
+command and datadir to resume. `--blocks N` instead stops after N additional
+full blocks in this invocation. Old `OP_TRUE` datadirs cannot be migrated:
+changing the challenge defines a different network.
+
+`--block-interval SECONDS` accepts finite nonnegative values. It targets the
+wall-clock duration of each full-block generation cycle, including construction,
+signing and grinding. Zero means no deliberate waiting. If work already exceeds
+the target, the next cycle starts immediately. The initial 100 maturity blocks
+are backdated and generated without interval delays, but are also signed.
+After bootstrap, timestamps follow wall time and median-time-past requirements.
+Normal signet retargets and subsidy halvings apply; difficulty is **not frozen**.
+Fast generation can therefore increase difficulty at later retargets.
+
+The challenge is `OP_2 PUSH32 SHA256(public_key)`. Its BIP325 virtual witness is
+exactly `[signature, public_key]`. The persistent block-authority key uses only
+stateless signatures, avoiding finite leaf capacity or rollback-sensitive
+state for continuous block signing. Its private seed is saved atomically with
+mode `0600` in `shrincs-signer-key.json`. Back it up securely. Loss prevents
+further block authorization; disclosure lets another party authorize blocks.
+
+P2P listens by default on `--port` (38333). Use repeatable `--bind ADDRESS` to
+restrict interfaces and `--addnode HOST:PORT` for explicit peers. Open/forward
+only the chosen P2P port for participants. No automatic seed peers are used.
+RPC remains cookie-authenticated on localhost at a dynamically chosen port;
+never expose RPC or share the datadir/cookie/private key. `--listen=0` disables
+listening and outbound peer connections for isolated checks.
+
+Share only `shrincs-participant.conf` and a reachable signer/peer address.
+On another machine, with a separate datadir and this branch's rebuilt daemon:
+
+```sh
+mkdir -p /absolute/path/participant
+build/bin/bitcoind -datadir=/absolute/path/participant \
+  -conf=/absolute/path/shared/shrincs-participant.conf \
+  -addnode=SIGNER_HOST:38333
+```
+
+The exported participant config contains the challenge and transaction
+activation settings, not the private key or RPC credentials. It does not
+advertise a hostname automatically. The signer config is regenerated at each
+start. Do not start a second daemon on its datadir while the generator runs.
+
+Each full block uses a separate disposable transaction key and two spend chains,
+balancing stateful/stateless transaction weight approximately equally. Stateful
+leaves are durably reserved before signing and never reused. These workload
+secrets are not saved: generated transaction funds are not recoverable wallet
+funds. The block-authority signature is accounted for at full coinbase base
+weight, not witness-discounted weight. Packing signs an additional smallest-path
+transaction to prove it cannot fit; no junk padding is used.
+
+`--workers` accepts 1..4 signing processes (default four). Reference signing is
+CPU-intensive and non-constant-time. Only message-independent trees are cached,
+not signatures. `--bitcoind`, `--bitcoin-util`, `--startup-timeout`, and
+`--grind-timeout` customize binaries and deadlines. Expired grinding attempts
+are discarded without relaxing proof of work. Stale candidates are discarded
+with their disposable workload keys.
+
+Retained artifacts include:
+
+* `signet/`: blocks and chainstate.
+* `shrincs-signer-key.json`: **private** persistent block signer seed.
+* `shrincs-participant.conf`: shareable network configuration.
+* `shrincs-signer.conf`: local daemon settings.
+* `shrincs-run.json`: stable public identity and bootstrap metadata.
+* `shrincs-report.json`: bounded latest-run/tip snapshot.
+* `shrincs-blocks.jsonl`: append-only accepted-block metrics.
+* `shrincs-leaves.json`: latest reserved disposable stateful-key range.
+* `daemon-console.log`: daemon diagnostics.
+
+SIGINT/SIGTERM interrupts delays and cancels pending workload signing, then
+stops the owned daemon gracefully. Full-chain verification is not repeated on
+every continuous iteration. To inspect a stopped chain, start its daemon using
+`-datadir=... -conf=/absolute/path/shrincs-signer.conf`; use the matching config
+with `bitcoin-cli` to run `verifychain 4 0`.
+
 getcoins.py
 ===========
 
