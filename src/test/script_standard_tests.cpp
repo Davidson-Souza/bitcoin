@@ -4,8 +4,12 @@
 
 #include <test/data/bip341_wallet_vectors.json.h>
 
+#include <coins.h>
 #include <key.h>
 #include <key_io.h>
+#include <policy/feerate.h>
+#include <policy/policy.h>
+#include <primitives/transaction.h>
 #include <script/script.h>
 #include <script/signingprovider.h>
 #include <script/solver.h>
@@ -24,6 +28,31 @@ BOOST_AUTO_TEST_CASE(dest_default_is_no_dest)
 {
     CTxDestination dest;
     BOOST_CHECK(!IsValidDestination(dest));
+}
+
+BOOST_AUTO_TEST_CASE(native_shrincs_input_policy)
+{
+    CCoinsView base;
+    CCoinsViewCache coins{&base};
+    CMutableTransaction tx;
+    tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256{1}), 0});
+    tx.vout.emplace_back(10000, CScript() << OP_2 << std::vector<unsigned char>(32, 1));
+
+    TxoutType type;
+    BOOST_CHECK(IsStandard(tx.vout[0].scriptPubKey, type));
+    std::string reason;
+    BOOST_CHECK(IsStandardTx(CTransaction{tx}, std::nullopt, true, CFeeRate{DUST_RELAY_TX_FEE}, reason));
+
+    // Only native v2/32 gains recognition. Other unknown versions and program
+    // lengths still fail the input policy check before script verification.
+    for (int version = 1; version <= 16; ++version) {
+        for (size_t size = 2; size <= 40; ++size) {
+            const CScript script = CScript() << CScript::EncodeOP_N(version) << std::vector<unsigned char>(size, 1);
+            coins.AddCoin(tx.vin[0].prevout, Coin{CTxOut{20000, script}, 1, false}, true);
+            BOOST_CHECK_EQUAL(AreInputsStandard(CTransaction{tx}, coins, /*shrincs_active=*/false), version == 1 && size == 32);
+            BOOST_CHECK_EQUAL(AreInputsStandard(CTransaction{tx}, coins, /*shrincs_active=*/true), size == 32 && (version == 1 || version == 2));
+        }
+    }
 }
 
 BOOST_AUTO_TEST_CASE(script_standard_Solver_success)

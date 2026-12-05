@@ -182,7 +182,7 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
  *
  * Note that only the non-witness portion of the transaction is checked here.
  */
-bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
+bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs, bool shrincs_active)
 {
     if (tx.IsCoinBase()) {
         return true; // Coinbases don't use vin normally
@@ -193,11 +193,11 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 
         std::vector<std::vector<unsigned char> > vSolutions;
         TxoutType whichType = Solver(prev.scriptPubKey, vSolutions);
-        if (whichType == TxoutType::NONSTANDARD || whichType == TxoutType::WITNESS_UNKNOWN) {
-            // WITNESS_UNKNOWN failures are typically also caught with a policy
-            // flag in the script interpreter, but it can be helpful to catch
-            // this type of NONSTANDARD transaction earlier in transaction
-            // validation.
+        if (whichType == TxoutType::NONSTANDARD ||
+            (whichType == TxoutType::WITNESS_UNKNOWN && !(shrincs_active && prev.scriptPubKey.IsPayToWitnessShrincs()))) {
+            // Recognize native SHRINCS only after activation without extending
+            // Solver's wallet-facing output types. Other unknown programs
+            // remain nonstandard; signatures are checked by the interpreter.
             return false;
         } else if (whichType == TxoutType::SCRIPTHASH) {
             std::vector<std::vector<unsigned char> > stack;

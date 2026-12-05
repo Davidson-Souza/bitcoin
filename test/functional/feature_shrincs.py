@@ -4,10 +4,10 @@
 # file COPYING or https://opensource.org/license/mit/.
 """Exercise native OP_2 PUSH32 SHA256(pubkey) with independent reference signatures.
 
-No wallet or mempool policy is involved. Every acceptance/rejection uses a
-solved block submitted to bitcoind, with a fresh witness commitment. The
-vendored oracle's provenance and regeneration command are in
- data/generate_shrincs.py. All deterministic secrets are public test material.
+Exercise ordinary standard-policy mempool submission as well as consensus
+acceptance/rejection using solved blocks with fresh witness commitments.
+The vendored oracle's provenance and regeneration command are in
+data/generate_shrincs.py. All deterministic secrets are public test material.
 """
 
 from copy import deepcopy
@@ -17,9 +17,9 @@ import struct
 from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase
 from test_framework.crypto import shrincs as ref
 from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut, ser_string
-from test_framework.script import CScript, OP_2, OP_TRUE, OP_HASH160, OP_EQUAL
+from test_framework.script import CScript, OP_2, OP_3, OP_TRUE, OP_HASH160, OP_EQUAL
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, assert_raises_rpc_error
 
 
 def sha256(data):
@@ -44,6 +44,7 @@ class ShrincsTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
+        self.extra_args = [["-acceptnonstdtxn=0"]]
 
     def submit(self, transactions=(), *, error=None):
         node = self.nodes[0]
@@ -69,12 +70,117 @@ class ShrincsTest(BitcoinTestFramework):
         for witness, signature in zip(tx.wit.vtxinwit, signatures):
             witness.scriptWitness.stack = [signature, public]
 
+    def test_standard_relay(self, coin):
+        node = self.nodes[0]
+        secret, public = ref.shrincs_keygen(b"\x42" * 48, bytes([1, 2]))
+        program = CScript([OP_2, sha256(public)])
+        nested = CScript([OP_HASH160, hashlib.new("ripemd160", sha256(program)).digest(), OP_EQUAL])
+        scripts = [
+            CScript([OP_TRUE]),  # Reserve a coin for the consensus-only tests.
+            program,
+            program,
+            CScript([OP_2, b"\x01" * 31]),
+            CScript([OP_2, b"\x01" * 33]),
+            CScript([OP_3, b"\x01" * 32]),
+            nested,
+        ]
+        funding = CTransaction()
+        funding.vin = [CTxIn(COutPoint(coin.sha256, 0))]
+        amount = (coin.vout[0].nValue - 10000) // len(scripts)
+        funding.vout = [CTxOut(amount, script) for script in scripts]
+        # Bootstrap confirmed outputs without requiring a wallet.
+        self.submit([funding])
+        funding.rehash()
+
+        def spend(index):
+            tx = CTransaction()
+            tx.vin = [CTxIn(COutPoint(funding.sha256, index))]
+            tx.vout = [CTxOut(amount - 10000, program)]
+            return tx
+
+        def reject(tx, reason):
+            raw = tx.serialize().hex()
+            result = node.testmempoolaccept([raw])[0]
+            assert_equal(result["allowed"], False)
+            assert reason in result["reject-reason"], result
+            assert_raises_rpc_error(-26, reason, node.sendrawtransaction, raw)
+            assert_equal(node.getrawmempool(), [])
+
+        for index, component, state in [(1, "SF", 0), (2, "SL", None)]:
+            self.log.info(f"Testing ordinary mempool submission of native {component} signatures")
+            tx = spend(index)
+            digest = signature_hash(tx, [funding.vout[index]], 0)
+            signature = ref.shrincs_sign(digest, b"", secret, state, None)
+            assert ref.shrincs_verify(digest, signature, b"", public)
+            self.witness(tx, [signature], public)
+
+            if component == "SF":
+                # Standard relay must not turn preactivation anyone-can-spend
+                # consensus semantics into permission to relay v2 spends.
+                self.restart_node(0, ["-acceptnonstdtxn=0", "-vbparams=shrincs:0:9223372036854775807"])
+                assert_equal(node.getdeploymentinfo()["deployments"]["shrincs"]["active"], False)
+                reject(tx, "bad-txns-nonstandard-inputs")
+                self.restart_node(0)
+
+            for stack, reason in [
+                ([], "Witness program was passed an empty witness"),
+                ([signature], "Witness program hash mismatch"),
+                ([signature, public, b"extra"], "Witness program hash mismatch"),
+                ([signature, public[:-1]], "Witness program hash mismatch"),
+                ([signature, bytes([public[0] ^ 1]) + public[1:]], "Witness program hash mismatch"),
+                ([b"", public], "Invalid SHRINCS signature"),
+                ([signature[:-1], public], "Invalid SHRINCS signature"),
+                ([signature + b"\x00", public], "Invalid SHRINCS signature"),
+                ([signature[:-1] + bytes([signature[-1] ^ 1]), public], "Invalid SHRINCS signature"),
+            ]:
+                bad = deepcopy(tx)
+                bad.wit.vtxinwit[0].scriptWitness.stack = stack
+                reject(bad, reason)
+            bad = deepcopy(tx)
+            bad.vin[0].scriptSig = CScript([b"nonempty"])
+            reject(bad, "Witness requires empty scriptSig")
+
+            # Native recognition does not bypass transaction resource/fee rules.
+            bad = deepcopy(tx)
+            bad.vout[0].nValue -= 1
+            bad.vout.append(CTxOut(1, program))
+            reject(bad, "dust")
+            bad = deepcopy(tx)
+            bad.vout[0].nValue = amount
+            reject(bad, "min relay fee not met")
+            bad = deepcopy(tx)
+            bad.wit.vtxinwit[0].scriptWitness.stack.append(b"\x00" * 400000)
+            reject(bad, "tx-size")
+
+            assert_equal(node.testmempoolaccept([tx.serialize().hex()])[0]["allowed"], True)
+            txid = node.sendrawtransaction(tx.serialize().hex())
+            assert_equal(txid, tx.rehash())
+            assert_equal(node.getrawmempool(), [txid])
+            assert_equal(node.getmempoolentry(txid)["wtxid"], tx.getwtxid())
+            self.submit([tx])
+            assert_equal(node.getrawmempool(), [])
+
+        # Other unknown programs remain nonstandard, and wrapping v2 in P2SH
+        # does not acquire native SHRINCS semantics.
+        for index in range(3, len(scripts)):
+            tx = spend(index)
+            if scripts[index] == nested:
+                tx.vin[0].scriptSig = CScript([program])
+                reason = "Witness version reserved for soft-fork upgrades"
+            else:
+                reason = "bad-txns-nonstandard-inputs"
+            reject(tx, reason)
+            self.witness(tx, [b"not a signature"], public)
+            reject(tx, reason)
+        return funding
+
     def run_test(self):
         first = self.submit()
         for _ in range(100):
             self.submit()
         coin = first.vtx[0]
         coin.rehash()
+        coin = self.test_standard_relay(coin)
         for shape, component, counter in [(1, "balanced", 0), (0, "unbalanced", 1), (1, "stateless", None)]:
             self.log.info(f"Testing {component} full SHRINCS block spends")
             secret, public = ref.shrincs_keygen(bytes(range(48)), bytes([shape, 2]))
